@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 from scipy import signal
 
-__all__ = ["np", "pd", "plt", "signal", "mdates", "setup_plots", "load_session", "Session",
+__all__ = ["np", "pd", "plt", "signal", "mdates", "setup_plots", "load_session", "Session", "fix_stretched_frames",
            "decorate", "time_axis", "plot_env", "Detail", "bandpass",
            "PPGGrid", "ZoomSpectrogram", "detect_r_peaks",
            "beat_table", "ppi_table", "hrv_time", "hrv_freq", "hrv_windows"]
@@ -58,6 +58,7 @@ class Session:
     path: Path
     manifest: dict
     streams: dict = field(default_factory=dict)   # (device_id, signal) -> DataFrame
+    retimed: dict = field(default_factory=dict)   # (device_id, signal) -> frames re-timed after a loss
 
     @property
     def tz(self):
@@ -134,7 +135,8 @@ def load_session(path):
 
     `elapsed_s` is seconds since the log started on the phone clock (shared by all sensors).
     Sensor timestamps (ns since 2000-01-01) are moved onto the phone clock with the device's
-    clockOffsetMs. Streams without sensor timestamps (hr, rr, markers; ppi when it is all zeros)
+    clockOffsetMs. Frames the SDK stretched over a Bluetooth loss are re-timed first
+    (`fix_stretched_frames`, counts in `Session.retimed`). Streams without sensor timestamps (hr, rr, markers; ppi when it is all zeros)
     use the phone receive time.
     """
     path = Path(path)
@@ -150,6 +152,9 @@ def load_session(path):
             continue
         df = pd.read_csv(f, engine=engine)
         dev = meta.get("deviceId")
+        fixed = fix_stretched_frames(df)
+        if fixed:
+            s.retimed[(dev, meta["signal"])] = fixed
         if "sensor_ts_ns" in df and (df["sensor_ts_ns"] != 0).any():
             ns = df["sensor_ts_ns"].astype("int64") + epoch_ns + int(round(offset_ms.get(dev, 0.0) * 1e6))
         else:
@@ -158,6 +163,36 @@ def load_session(path):
         df["t"] = s.to_local(df["elapsed_s"].to_numpy())
         s.streams[(dev, meta["signal"])] = df
     return s
+
+
+def fix_stretched_frames(df):
+    """Re-time frames whose samples the Polar SDK spread over a Bluetooth loss.
+
+    The SDK places a frame's samples evenly between the previous frame it received and this one.
+    When frames were lost in between (edge of range, a busy radio, high sample rates), the samples
+    of the next frame are stretched over the whole loss: e.g. 94 samples of 416 Hz ACC 33 ms apart
+    instead of 2.4 ms. The last sample carries the frame's own timestamp and is right, so the others
+    are rebuilt backwards from it at the stream's normal spacing; the loss then shows as a gap.
+    Returns the number of frames re-timed (the original values stay in `sensor_ts_ns_sdk`)."""
+    if "frame" not in df or "sensor_ts_ns" not in df or len(df) < 3:
+        return 0
+    ts = df["sensor_ts_ns"].to_numpy(np.int64)
+    d = np.diff(ts)
+    if not (d > 0).any():
+        return 0
+    period = np.median(d[d > 0])
+    frame = df["frame"].to_numpy()
+    run = np.r_[0, np.cumsum(frame[1:] != frame[:-1])]          # one id per frame as written
+    inner = pd.Series(np.r_[np.nan, d], dtype=float).where(np.r_[False, run[1:] == run[:-1]])
+    spacing = inner.groupby(run).transform("median").to_numpy()
+    bad = spacing > 1.5 * period
+    if not bad.any():
+        return 0
+    from_end = pd.Series(run).groupby(run).cumcount(ascending=False).to_numpy()
+    last = pd.Series(ts).groupby(run).transform("last").to_numpy(np.int64)
+    df["sensor_ts_ns_sdk"] = ts
+    df["sensor_ts_ns"] = np.where(bad, last - np.round(from_end * period).astype(np.int64), ts)
+    return int(len(np.unique(run[bad])))
 
 
 def _has(module):
