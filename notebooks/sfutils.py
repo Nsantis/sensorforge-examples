@@ -117,6 +117,21 @@ class Session:
         return mk if mk is not None else pd.DataFrame(columns=["elapsed_s", "label"])
 
     @property
+    def events(self):
+        """The manifest's events as a table: elapsed_s, kind, device, detail (see the README)."""
+        rows = [((pd.Timestamp(e["at"]) - self.start).total_seconds(), e["kind"], e.get("deviceId"), e.get("detail"))
+                for e in self.manifest.get("events", [])]
+        return pd.DataFrame(rows, columns=["elapsed_s", "kind", "device", "detail"]).sort_values("elapsed_s",
+                                                                                              ignore_index=True)
+
+    @property
+    def record_pressed_s(self):
+        """When Record was pressed (s), for a log that starts with buffered preview data; else None."""
+        ev = self.events
+        hit = ev.loc[ev["kind"] == "recordPressed", "elapsed_s"]
+        return float(hit.iloc[0]) if len(hit) else None
+
+    @property
     def outages(self):
         """Connection gaps per device from the manifest's disconnected → reconnected events."""
         rows, open_ = [], {}
@@ -229,9 +244,22 @@ def _has(module):
 # Plot helpers
 
 def decorate(ax, s, labels=False):
-    """Markers as dashed lines, connection gaps shaded grey."""
+    """Markers as dashed lines, connection gaps shaded grey, the preview part of a log (before
+    Record was pressed) hatched, and streams the app restarted after they went silent as dotted
+    orange lines."""
     for _, o in s.outages.iterrows():
         ax.axvspan(s.to_local(o["from_s"]), s.to_local(o["to_s"]), color="0.5", alpha=0.25, lw=0)
+    pressed = s.record_pressed_s
+    if pressed is not None:
+        ax.axvspan(s.to_local(0), s.to_local(pressed), facecolor="none", edgecolor="0.6", hatch="//", lw=0)
+        ax.axvline(s.to_local(pressed), color="0.3", ls=":", lw=1)
+        if labels:
+            # At the bottom, so it doesn't run into marker labels at the top.
+            ax.annotate("Record", (s.to_local(pressed), 0), xycoords=("data", "axes fraction"), xytext=(3, 4),
+                        textcoords="offset points", fontsize=8, color="0.3")
+    ev = s.events
+    for t in ev.loc[ev["kind"] == "streamStalled", "elapsed_s"]:
+        ax.axvline(s.to_local(t), color="C1", ls=":", lw=1)
     for _, mk in s.markers.iterrows():
         x = s.to_local(mk["elapsed_s"])
         ax.axvline(x, color="C3", ls="--", lw=1)
